@@ -1,0 +1,28 @@
+# Single-process config: NO distributed backend, so NCCL is never initialised.
+#
+# WHY THIS EXISTS
+# The 2-rank path (accelerate_config.yaml) wedges during NCCL bring-up. Eight runs so far --
+# 1503341, 1508539, 1508554, 1509049, 1509134, 1509223 -- died the same way: both ranks spinning
+# at sm=99%/mem=0%, ~92W of 300W, no progress, no error. The torch watchdog never fires even
+# after 65 min against a 30 min PG timeout, which means execution never reached a collective;
+# it is stuck in ncclCommInitRank itself. Ruled out along the way: node type (Ada and H200
+# both), rendezvous port collision, GPU P2P (reports OK), other tenants on the GPUs, NCCL RAS
+# fixed-port collision, and NCCL_SOCKET_IFNAME=lo.
+#
+# distributed_type: NO makes accelerate run one process on one GPU. Roughly 2x the wall clock
+# of a working 2-rank run, but it cannot hit this failure mode at all.
+#
+# Use with --gres=gpu:1:
+#   accelerate launch --config_file accelerate_config_1gpu.yaml evaluation_script.py ...
+compute_environment: LOCAL_MACHINE
+debug: false
+distributed_type: 'NO'
+downcast_bf16: 'no'
+enable_cpu_affinity: false
+gpu_ids: '0'
+machine_rank: 0
+main_training_function: main
+mixed_precision: 'no'
+num_machines: 1
+num_processes: 1
+use_cpu: false
