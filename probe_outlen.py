@@ -35,14 +35,14 @@ import glob
 import numpy as np
 from scipy.stats import spearmanr
 from sklearn.linear_model import Ridge
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 
 ALPHAS = (1e2, 1e3, 1e4, 1e5)
 
 
 def load(features_npz, labels_csv, label_col="effective_tokens"):
-    """(hs_answer, length, doc_id) for the docs present in BOTH files, aligned by doc_id."""
+    """(hs_answer, length, doc_id, level) for docs present in BOTH files, aligned by doc_id."""
     z = np.load(features_npz, allow_pickle=True)
     lab = {}
     with open(labels_csv, newline="", encoding="utf-8") as fh:
@@ -54,17 +54,37 @@ def load(features_npz, labels_csv, label_col="effective_tokens"):
         raise SystemExit(f"no doc_id overlap between {features_npz} and {labels_csv}")
     keep = np.asarray(keep)
     doc = z["doc_id"][keep].astype(int)
-    return z["hs_answer"][keep].astype(np.float32), np.array([lab[d] for d in doc]), doc
+    return (z["hs_answer"][keep].astype(np.float32), np.array([lab[d] for d in doc]),
+            doc, z["level"][keep])
 
 
-def fit(X_all, y, seed=0):
-    """Ridge on log2(tokens); layer and alpha picked on a val split of TRAIN. Returns predict().
+def make_cv_folds(level, n_splits=5, seed=0):
+    """Stratified-by-level CV: 20% test per fold, 60/20 of the total as train/val.
+
+    Identical to dllm_probe/probe/cv.py in the companion repo, so the length target is
+    estimated under the same protocol as the difficulty and success targets there and the
+    paper needs one methods paragraph, not three.
+    """
+    idx = np.arange(len(level))
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    folds = []
+    for trainval, test in skf.split(idx, level):
+        try:
+            train, val = train_test_split(trainval, test_size=0.25, random_state=seed,
+                                          stratify=level[trainval])
+        except ValueError:                       # a level too small to stratify
+            train, val = train_test_split(trainval, test_size=0.25, random_state=seed)
+        folds.append((train, val, test))
+    return folds
+
+
+def fit(X_all, y, tr, va):
+    """Ridge on log2(tokens); layer and alpha picked on `va`. Returns predict().
 
     log2 because answer lengths are right-skewed and the downstream cost is multiplicative --
     being 100 tokens short matters far more on a 150-token answer than on a 900-token one.
     """
     t = np.log2(np.maximum(y, 1.0))
-    tr, va = train_test_split(np.arange(len(y)), test_size=0.2, random_state=seed)
 
     best = None                       # (val MAE in tokens, layer, scaler, model)
     for L in range(X_all.shape[1]):
@@ -112,8 +132,13 @@ def read_alloc(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--train-features", required=True)
-    ap.add_argument("--train-labels", required=True)
+    ap.add_argument("--cv", type=int, default=0, metavar="K",
+                    help="K-fold out-of-fold CV on the EVAL task instead of fitting on a "
+                         "separate train task. Use this for datasets with no train split; the "
+                         "folds match the companion repo's protocol exactly (stratified by "
+                         "level, 20%% test, 60/20 train/val, seed 0).")
+    ap.add_argument("--train-features", help="required unless --cv")
+    ap.add_argument("--train-labels", help="required unless --cv")
     ap.add_argument("--eval-features", required=True)
     ap.add_argument("--eval-labels", default=None, help="optional; only to report accuracy")
     ap.add_argument("--out", required=True)
@@ -131,13 +156,29 @@ def main():
                          "Scored on the docs they share with the probe, so every row is the "
                          "same problem set.")
     args = ap.parse_args()
+    if not args.cv and not (args.train_features and args.train_labels):
+        ap.error("give --train-features/--train-labels, or --cv K to fit on the eval task itself")
 
-    Xtr, ytr, _ = load(args.train_features, args.train_labels, args.label_col)
-    print(f"train: {len(ytr)} docs, {Xtr.shape[1]} layers")
-    predict = fit(Xtr, ytr, args.seed)
+    Xev, yev, doc, lvl = load(args.eval_features, args.eval_labels or args.train_labels,
+                              args.label_col)
 
-    Xev, yev, doc = load(args.eval_features, args.eval_labels or args.train_labels, args.label_col)
-    pred = predict(Xev) * args.scale
+    if args.cv:
+        # OUT-OF-FOLD. Every problem's canvas is predicted by a model that never saw it, so the
+        # concatenated predictions are a legitimate allocation for ONE generation run -- CV costs
+        # no extra GPU here, because the expensive step is generation, not fitting.
+        print(f"{args.cv}-fold CV on {len(yev)} docs, {Xev.shape[1]} layers "
+              f"(stratified by level, seed {args.seed})")
+        pred = np.full(len(yev), np.nan)
+        for i, (tr, va, te) in enumerate(make_cv_folds(lvl, args.cv, args.seed)):
+            print(f"  fold {i}: ", end="")
+            pred[te] = fit(Xev, yev, tr, va)(Xev[te])
+        assert not np.isnan(pred).any(), "some docs never landed in a test fold"
+    else:
+        Xtr, ytr, _, _ = load(args.train_features, args.train_labels, args.label_col)
+        print(f"train: {len(ytr)} docs, {Xtr.shape[1]} layers")
+        tr, va = train_test_split(np.arange(len(ytr)), test_size=0.2, random_state=args.seed)
+        pred = fit(Xtr, ytr, tr, va)(Xev)
+    pred = pred * args.scale
 
     if args.eval_labels:
         # Every predictor is scored on the SAME docs -- the intersection of the probe's eval

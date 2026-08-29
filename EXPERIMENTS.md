@@ -117,6 +117,32 @@ python probe_outlen.py \
     --out results/alloc_probe_outlen.csv --scale 1.25
 ```
 
+**Datasets with no train split** (gsm8k, or MATH if you would rather not use `math_train`) use
+`--cv 5` instead of `--train-features/--train-labels`. That fits out-of-fold on the eval task
+itself, with the *same* folds as the companion repo -- stratified by `level`, 20% test, 60/20
+train/val, seed 0 -- so the length target is estimated under one protocol with the difficulty
+and success targets and the paper needs a single methods paragraph.
+
+CV costs no extra GPU: every problem's canvas is predicted by a model that never saw it, so the
+concatenated out-of-fold predictions are a legitimate allocation for **one** generation run.
+
+```bash
+python probe_outlen.py --cv 5 \
+    --eval-features results/features_math500/features_math500_c512.npz \
+    --eval-labels   results/outlen_labels/math500_2048/per_problem_tokens.csv \
+    --compare "stage1=results/stage1_only-2048/*/stage1_alloc.rank*.csv" \
+    --out results/alloc_probe_cv.csv --scale 1.25
+```
+
+Report both where you can: `math_train -> math500` is the transfer setting (no target labels
+needed, which is how it would actually be deployed), `--cv 5` is the in-domain ceiling. The gap
+between them measures domain shift, which is a result rather than a caveat.
+
+**Every baseline must run at the same `max_gen_length` as the label.** Stage-1 capped at 512
+cannot allocate above 512, so scoring it against labels that reach 2048 handicaps it and the
+comparison is worthless. Use `MAX_GEN_LENGTH=2048` for Stage-1 and the same ceiling for
+SmartCrop.
+
 CPU, under a minute. Every predictor is scored on the docs they all share, so the rows are the
 same problem set:
 
