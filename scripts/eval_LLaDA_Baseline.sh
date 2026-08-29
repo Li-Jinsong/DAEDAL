@@ -31,7 +31,7 @@ BASE_OUTPUT_PATH="${BASE_OUTPUT_PATH:-./results/baseline_daedal}"
 MODEL_PATH="./ckpts/LLaDA-8B-Instruct"
 MAIN_PROCESS_PORT="${MAIN_PROCESS_PORT:-$(( 20000 + (${SLURM_JOB_ID:-$$} % 10000) ))}"
 
-TASKS=("math500")
+TASKS=(${TASKS:-math500})                      # math500 | math_train; override via env
 LENGTHS=(${LENGTHS:-32 64 128 256 512})        # the probe ladder; override via env
 
 for task in "${TASKS[@]}"; do

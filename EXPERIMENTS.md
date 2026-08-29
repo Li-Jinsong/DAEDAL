@@ -25,97 +25,167 @@ the target for a run here. That is what `capture_task_features.py` is for: it re
 repo's prompt exactly and reads the dataset from the task's own YAML, so `doc_id` is the
 harness's own `doc_id` and nothing has to be aligned by hand.
 
-## Experiment 1 — can the probe predict answer length?
+## Reproducing
 
-One forward pass over `[prompt][MASK x c]`, before any token exists, vs. the length the model
-goes on to generate.
+Setup is upstream DAEDAL's: create the env from `requirements.txt`, and put the checkpoint at
+`./ckpts/LLaDA-8B-Instruct`. `accelerate_config.yaml` is not committed (it is cluster-specific)
+-- edit upstream's for your GPU count and ports.
 
-### 1. Label: uncensored answer length
+Everything below runs from the repo root. Times are for one H200.
 
-At canvas 1024 in the companion repo, 55% of MATH answers and 81% of E2H-AMC answers were still
-running when the canvas ended -- those rows are not lengths, they are lower bounds, and
-regressing on them biases every predictor short. Label at a canvas wide enough that almost
-nothing truncates:
+### Step 1 -- label: how long is the answer, really?
 
-```bash
-LENGTHS=2048 BASE_OUTPUT_PATH=./results/outlen_labels bash scripts/eval_LLaDA_Baseline.sh
-python metrics/math500.py --res_path results/outlen_labels/math500_2048 \
-                          --model_path ./ckpts/LLaDA-8B-Instruct
-python make_alloc_from_actual.py --src results/outlen_labels/math500_2048 \
-                                 --out results/outlen_math500_2048.csv --scale 1.0
-```
-
-The baseline script pins the canvas by setting both stage thresholds to 0, so nothing expands.
-`metrics/math500.py` writes `per_problem_tokens.csv`; the column that matters is
-**`effective_tokens`** (total minus trailing EOS padding) -- `total_raw_tokens` is just the
-canvas and is constant. Check the truncation rate at 2048 before going further.
-
-### 2. Features and probe
+Both tasks, at a canvas wide enough that almost nothing truncates. `math_train` fits the probe,
+`math500` evaluates it; they are disjoint.
 
 ```bash
-python capture_task_features.py --task math_train      # fit set,  3262 problems
-python capture_task_features.py --task math500         # eval set,  500 problems
+TASKS=math_train LENGTHS=2048 BASE_OUTPUT_PATH=./results/outlen_labels \
+    bash scripts/eval_LLaDA_Baseline.sh
+TASKS=math500    LENGTHS=2048 BASE_OUTPUT_PATH=./results/outlen_labels \
+    bash scripts/eval_LLaDA_Baseline.sh
+
+for d in math_train_2048 math500_2048; do
+  python metrics/math500.py --res_path results/outlen_labels/$d \
+                            --model_path ./ckpts/LLaDA-8B-Instruct
+done
 ```
 
-Fit `effective_tokens ~ hs_answer` on `math_train`, predict on `math500`, write
-`doc_id,problem_id,length` (the schema every allocator here reads).
+This writes `per_problem_tokens.csv` in each directory. The column that matters is
+**`effective_tokens`** = generated tokens minus the trailing EOS padding; `total_raw_tokens` is
+just the canvas and is the same for every problem.
 
-### 3. Baselines, as predictors
+The baseline script pins the canvas by setting both stage thresholds to 0, so nothing expands
+and the measured length is the model's own, not the allocator's.
 
-| predictor | forward passes |
+**Check the truncation rate before going on.** At canvas 1024 in the companion repo, 55% of MATH
+answers were still running when the canvas ended -- those rows are lower bounds, not lengths,
+and regressing on them biases every predictor short. At 2048 it should be a few percent:
+
+```bash
+python - <<'EOF'
+import csv
+for d in ("math_train_2048", "math500_2048"):
+    v = [float(r["effective_tokens"])
+         for r in csv.DictReader(open(f"results/outlen_labels/{d}/per_problem_tokens.csv"))]
+    print(d, "n", len(v), "median", sorted(v)[len(v)//2],
+          "hit the canvas", f"{sum(x >= 2040 for x in v)/len(v):.1%}")
+EOF
+```
+
+### Step 2 -- capture step-0 features
+
+One forward pass per problem over `[prompt][MASK x 512]`. **The canvas must be the same for both
+tasks** -- `[prompt][MASK x 64]` and `[prompt][MASK x 512]` are different inputs and give
+different hidden states, so a probe fitted at one canvas does not transfer to another.
+
+```bash
+python capture_task_features.py --task math_train --canvases 512 --pools hs_answer
+python capture_task_features.py --task math500   --canvases 512 --pools hs_answer
+```
+
+~25 min per task. Writes `results/features_<task>/features_<task>_c512.npz`, keyed by the
+harness's own `doc_id`, so nothing has to be aligned by hand.
+
+### Step 3 -- the two baselines
+
+Both write a per-problem allocation CSV, which is what makes them scoreable as *predictors*
+rather than only as end-to-end policies.
+
+```bash
+MAX_GEN_LENGTH=2048 bash scripts/eval_LLaDa_stage1.sh    # DAEDAL Stage-1, Stage-2 disabled
+bash scripts/eval_LLaDA_SmartCrop.sh                     # EOS inverse-survival crop
+```
+
+| | cost of the prediction |
 |---|---|
-| **probe** | **1** |
-| DAEDAL Stage-1 (`alloc_out`) | `ceil((L - 64) / 8)`, ~40 for a 384-token answer |
-| SmartCrop | 1 |
-| `prompt_len`, constant | 0 |
+| probe | **1** forward pass |
+| SmartCrop | **1** forward pass |
+| Stage-1 | `ceil((L - 64) / 8)` passes, ~40 for a 384-token answer |
 
-Stage-1's prediction is its `alloc_out`: the canvas it chose, captured before the
-`+eos_check_tokens/2` padding and before the clamp to `max_gen_length`.
+SmartCrop is the head-to-head at matched cost. Stage-1 is the one the probe beats on cost.
+
+### Step 4 -- fit the probe, and score everything (Experiment 1)
 
 ```bash
-MAX_GEN_LENGTH=2048 bash scripts/eval_LLaDa_stage1.sh     # serves Exp 1 AND Exp 2
-bash scripts/eval_LLaDA_SmartCrop.sh
+python probe_outlen.py \
+    --train-features results/features_math_train/features_math_train_c512.npz \
+    --train-labels   results/outlen_labels/math_train_2048/per_problem_tokens.csv \
+    --eval-features  results/features_math500/features_math500_c512.npz \
+    --eval-labels    results/outlen_labels/math500_2048/per_problem_tokens.csv \
+    --compare "smartcrop=results/smartcrop/*/smartcrop_alloc.rank*.csv" \
+              "stage1=results/stage1_only-2048/*/stage1_alloc.rank*.csv" \
+    --out results/alloc_probe_outlen.csv --scale 1.25
 ```
 
-Score all of them against the Exp-1 label with Spearman rho, MAE, and the asymmetric error split.
-Under- and over-allocation are not symmetric: short by <50 tokens -> 64.7% accuracy, short by
-200+ -> 14.9%, while over-allocating only wastes compute. Report `under_big`, not MAE.
+CPU, under a minute. Every predictor is scored on the docs they all share, so the rows are the
+same problem set:
 
-**This is the gate.** If the probe cannot match Stage-1 here, Exp 2 is only worth running for
-the cost argument.
+```
+predictor       rho      MAE      mean  short>50  short>200   long>50
+probe         ...
+smartcrop     ...
+stage1        ...
+oracle        1.000      0.0       ...      0.0%       0.0%      0.0%
+```
 
-## Experiment 2 — allocation at matched compute
+Read `short>200`, not MAE. Under- and over-allocation are not symmetric: short by <50 tokens ->
+64.7% solved, short by 200+ -> 14.9%, while over-allocating only wastes tokens.
 
-Every arm runs the **same decoder** and differs only in the initial canvas.
+`--scale` is a safety margin on the prediction, and SmartCrop has the same free knob in its
+`tau` (its paper sweeps 0.5-0.99). **Pick both on math_train, and pin them before looking at
+math500** -- otherwise you are tuning one side of your own comparison.
 
-| arm | model | how |
-|---|---|---|
-| uniform ladder | `LLaDA_DAEDAL` | both stage thresholds 0 |
-| Stage-1 | `LLaDA_DAEDAL` | `expand_eos_confidence_threshold=0.0` |
-| SmartCrop | `LLaDA_SmartCrop` | |
-| **probe** | `LLaDA_ProbeLen` | `alloc_csv=` the Exp-1 predictions |
-| oracle | `LLaDA_ProbeLen` | `alloc_csv=results/alloc_actual_math500_1024_x1.25.csv` |
-| **probe shuffled** | `LLaDA_ProbeLen` | same canvases, permuted across problems |
+**This is the gate.** If the probe cannot match SmartCrop here, Experiment 2 is only worth
+running for the cost argument.
+
+### Step 5 -- allocation at matched compute (Experiment 2)
+
+Every arm runs the same decoder and differs only in the initial canvas.
 
 ```bash
+# the cost-accuracy curve to interpolate against
 LENGTHS="128 256 512 1024 2048" BASE_OUTPUT_PATH=./results/uniform \
     bash scripts/eval_LLaDA_Baseline.sh
-ALLOC_CSV=./results/alloc_probe.csv BASE_OUTPUT_PATH=./results/probelen \
+
+# the probe
+ALLOC_CSV=./results/alloc_probe_outlen.csv BASE_OUTPUT_PATH=./results/probelen \
+    bash scripts/eval_LLaDA_ProbeLen.sh
+
+# oracle upper bound: the length actually generated, +25%
+python make_alloc_from_actual.py --src results/outlen_labels/math500_2048 \
+    --out results/alloc_oracle.csv --scale 1.25 --prefix math
+ALLOC_CSV=./results/alloc_oracle.csv BASE_OUTPUT_PATH=./results/oracle \
+    bash scripts/eval_LLaDA_ProbeLen.sh
+
+# CONTROL: the same canvases, permuted across problems
+python - <<'EOF'
+import csv, random
+rows = list(csv.DictReader(open("results/alloc_probe_outlen.csv")))
+lens = [r["length"] for r in rows]
+random.Random(0).shuffle(lens)
+with open("results/alloc_probe_shuffled.csv", "w", newline="") as fh:
+    w = csv.writer(fh); w.writerow(["doc_id", "problem_id", "length"])
+    for r, L in zip(rows, lens):
+        w.writerow([r["doc_id"], r["problem_id"], L])
+EOF
+ALLOC_CSV=./results/alloc_probe_shuffled.csv BASE_OUTPUT_PATH=./results/shuffled \
     bash scripts/eval_LLaDA_ProbeLen.sh
 ```
 
+Then grade each with `python metrics/math500.py --res_path <dir> --model_path ./ckpts/LLaDA-8B-Instruct`.
+
 **The shuffle control is not optional.** Same cost, per-problem matching destroyed. An earlier
-MLP here scored 27.2% matched against 29.8% shuffled -- worse than random assignment of its own
-canvases. Without the control, a "win" can be pure cost effect.
+MLP in this project scored 27.2% matched against 29.8% shuffled -- worse than random assignment
+of its own canvases. Without the control, a "win" can be pure cost effect.
 
-**Count the predictor's own cost.** Report two columns: generation passes (with
-`steps = gen_length`, this is the canvas) and total = generation + prediction. The probe adds 1
-pass; Stage-1 adds ~40. That gives two independent ways to win -- better accuracy at equal
-canvas, or equal accuracy at lower total cost.
+**Report two cost columns:** generation passes (with `steps = gen_length`, this is the canvas)
+and total = generation + prediction. The probe adds 1 pass, SmartCrop 1, Stage-1 ~40. That gives
+two independent ways to win -- better accuracy at equal canvas, or equal accuracy at lower total
+cost.
 
-**Never choose the operating point on test.** Use a budget match computed from test *features*
-only, or calibrate on a val split. Tuning a knob on test labels manufactured +2.3, +1.8 and
-+1.6 points in this project, all of which vanished under honest selection.
+**Never choose the operating point on test.** Match budgets using test *features* only, or
+calibrate on math_train. Tuning a knob on test labels manufactured +2.3, +1.8 and +1.6 points in
+this project, all of which vanished under honest selection.
 
 ## What this fork adds
 
@@ -141,7 +211,7 @@ which is a different question from "how long will the answer be".
 | `models/LLaDA_DAEDAL.py` | +33 / -0 | `alloc_out`; purely additive. Makes Stage-1's *prediction* readable per problem, so it can be scored as a predictor and not only end-to-end |
 | `models/__init__.py` | +3 / -1 | register `LLaDA_ProbeLen`, `LLaDA_SmartCrop` |
 | `metrics/math500.py` | +34 / -2 | emit `per_problem_tokens.csv` -- the length label |
-| `scripts/eval_LLaDA_Baseline.sh` | +39 / -40 | run the uniform baseline through the **same** decoder as every other arm, instead of vanilla `LLaDA` -- see the script header |
+| `scripts/eval_LLaDA_Baseline.sh` | +40 / -40 | run the uniform baseline through the **same** decoder as every other arm, instead of vanilla `LLaDA` (see the script header); `TASKS` overridable so it can label `math_train` too |
 | `scripts/eval_LLaDa_stage1.sh`, `eval_LLaDA_ProbeLen.sh`, `eval_LLaDA_SmartCrop.sh` | new | the three allocator arms |
 | `.gitignore` | | restore upstream's (it had been deleted locally) + `conda_envs/`, `logs/` |
 
