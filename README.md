@@ -1,3 +1,8 @@
+> **Fork note.** This fork adds a step-0 probe that predicts answer length in **one** forward
+> pass, and compares it against DAEDAL's Stage-1 as a canvas allocator. See
+> [EXPERIMENTS.md](EXPERIMENTS.md). Upstream code is unchanged apart from `alloc_out` in
+> `models/LLaDA_DAEDAL.py`. Companion repo: DLLMs_Waterloo.
+
 <div align="center">
 
 <h1>🏆 ICLR 2026</h1>
