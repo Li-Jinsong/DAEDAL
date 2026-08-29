@@ -56,7 +56,12 @@ def generate(
     eos_confidence_threshold=0.5,
     expand_eos_confidence_threshold=0.9,
     eos_check_tokens=32,
+    alloc_out=None,
 ):
+    """alloc_out: if a list is passed, the Stage-1 canvas length chosen PER SEQUENCE is appended
+    to it in batch order. Captured before the +eos_check_tokens/2 padding, before the clamp to
+    max_gen_length, and before any Stage-2 growth -- so it is the real allocation, which cannot
+    be recovered from the output token count once a sequence saturates the cap."""
     def _calculate_eos_confidence(logits, total_lengths, prompt_length, eos_check_tokens):
         if eos_token_id is None:
             return torch.zeros(logits.shape[0], device=logits.device)
@@ -123,6 +128,8 @@ def generate(
                     new_x_tensor[i, original_total_len : new_total_len_i] = mask_id
             x = new_x_tensor
             gen_lengths = new_gen_lengths
+        if alloc_out is not None:                      # Stage-1's decision, pre-padding/clamp
+            alloc_out.extend(int(v) for v in gen_lengths.tolist())
         new_gen_lengths_with_eos = gen_lengths + int(eos_check_tokens/2)
         new_gen_lengths_with_eos = torch.clamp(new_gen_lengths_with_eos, max=max_gen_length)
         max_new_total_len = prompt_length + new_gen_lengths_with_eos.max()
@@ -320,9 +327,11 @@ class LLaDA_DAEDAL(TemplateLM):
         mask_id: int = 126336,
         is_check_greedy : bool =True,
         assistant_prefix: Optional[str] = None,
+        alloc_out_csv: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__()
+        self.alloc_out_csv = alloc_out_csv
         self.mc_num = mc_num
         self.mask_id = mask_id
         self.remasking = remasking
@@ -782,8 +791,25 @@ class LLaDA_DAEDAL(TemplateLM):
     def loglikelihood(self, requests):
         raise NotImplementedError
 
+    def _write_alloc_csv(self, rows):
+        """Persist per-problem Stage-1 canvas allocations, one file PER RANK (all ranks run
+        concurrently under accelerate and would otherwise clobber a single path)."""
+        if not self.alloc_out_csv or not rows:
+            return
+        import csv as _csv
+        base, ext = os.path.splitext(self.alloc_out_csv)
+        path = f"{base}.rank{self.rank}{ext or '.csv'}"
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = _csv.writer(fh)
+            w.writerow(["doc_id", "prompt_len", "alloc_length"])
+            w.writerows(rows)
+        eval_logger.info(f"[alloc] wrote {len(rows)} Stage-1 allocations -> {path}")
+
     def generate_until(self, requests: List[Instance]) -> List[str]:
         res = []
+        alloc_rows = []
+        req_idx = 0
         bar = tqdm(total=len(requests), disable=(self.rank != 0), desc="Running generate_until requests")
         ds_data = [{"text": req.args[0]} for req in requests]
         ds = Dataset.from_list(ds_data)
@@ -797,10 +823,12 @@ class LLaDA_DAEDAL(TemplateLM):
                 truncation=self.truncation,
             )
             prompt_length = context_enc.shape[1]
+            batch_alloc = []
             out_list = generate(
                 model=self.model,
                 prompt=context_enc,
                 tokenizer=self.tokenizer,
+                alloc_out=batch_alloc,
                 initial_gen_length=gen_kwargs.get("initial_gen_length", 64),
                 max_gen_length=gen_kwargs.get("max_gen_length", 2048),
                 block_length=gen_kwargs.get("block_length", 32),
@@ -815,6 +843,10 @@ class LLaDA_DAEDAL(TemplateLM):
                 expand_eos_confidence_threshold=gen_kwargs.get("expand_eos_confidence_threshold", 0.9),
                 eos_check_tokens=gen_kwargs.get("eos_check_tokens", 32),
             )
+            for j, alloc in enumerate(batch_alloc):
+                if req_idx + j < len(requests):
+                    alloc_rows.append((requests[req_idx + j].doc_id, prompt_length, alloc))
+            req_idx += len(contexts)
             cont_toks_list = []
             for single_output in out_list:
                 generated_tokens = single_output[prompt_length:]
@@ -837,6 +869,7 @@ class LLaDA_DAEDAL(TemplateLM):
                 res.append(s)
                 bar.update(1)
         bar.close()
+        self._write_alloc_csv(alloc_rows)
         return res
 
     def apply_chat_template(
