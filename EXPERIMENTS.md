@@ -1,7 +1,8 @@
 # Canvas allocation from a step-0 probe
 
-Fork of [Li-Jinsong/DAEDAL](https://github.com/Li-Jinsong/DAEDAL) (ICLR 2026). Upstream code is
-unchanged except for `alloc_out` in `models/LLaDA_DAEDAL.py`; everything else here is additive.
+Fork of [Li-Jinsong/DAEDAL](https://github.com/Li-Jinsong/DAEDAL) (ICLR 2026), branch
+`probe-canvas`. Most of the fork is new files; the six upstream files it touches are listed at
+the bottom.
 
 Companion repo: **DLLMs_Waterloo** — the probe itself (3 models x 3 datasets, difficulty and
 success prediction). This repo holds only the **output-length / canvas-allocation** experiment.
@@ -122,9 +123,22 @@ only, or calibrate on a val split. Tuning a knob on test labels manufactured +2.
 |---|---|
 | `models/LLaDA_ProbeLen.py` | denoise at a per-problem canvas from a CSV; no expansion |
 | `models/LLaDA_SmartCrop.py` | EOS inverse-survival allocator (second published baseline) |
-| `models/LLaDA_DAEDAL.py` | **only upstream change**: `alloc_out` records the chosen canvas |
+| `models/LLaDA_DAEDAL.py` | *modified, additive*: `alloc_out` records the chosen canvas (+33/-0) |
 | `capture_task_features.py` | step-0 hidden states under this repo's prompt, keyed by `doc_id` |
 | `canvas_probe.py`, `feature_ranking.py` | probe fitting and feature selection |
 | `make_alloc_from_actual.py` | `per_problem_tokens.csv` -> `doc_id,problem_id,length` |
 | `dllm_eval/tasks/math_train/` | the 3262-problem fit set, disjoint from math500 |
 | `scripts/eval_LLaDA_{ProbeLen,SmartCrop,Baseline}.sh`, `eval_LLaDa_stage1.sh` | the arms above |
+
+### Upstream files this fork modifies
+
+| file | | |
+|---|---|---|
+| `models/LLaDA_DAEDAL.py` | +33 / -0 | `alloc_out`; purely additive |
+| `models/__init__.py` | +3 / -1 | register `LLaDA_ProbeLen`, `LLaDA_SmartCrop` |
+| `metrics/math500.py` | +34 / -2 | emit `per_problem_tokens.csv` (the length label) |
+| `scripts/eval_LLaDA_Baseline.sh` | +39 / -40 | run the uniform baseline through the **same** decoder as every other arm, instead of vanilla `LLaDA` -- see the script header |
+| `scripts/eval_LLaDA_DAEDAL.sh` | +11 / -35 | parameterise via env instead of hardcoding |
+| `accelerate_config.yaml` | +6 / -2 | local cluster settings (ports, GPU count) |
+
+Everything else is new files, so rebasing on upstream should stay cheap.
