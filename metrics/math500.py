@@ -1,6 +1,7 @@
 import json
 import re
 import os
+import csv
 import glob
 from transformers import AutoTokenizer
 import argparse
@@ -194,7 +195,8 @@ def parse_math500_answers_from_jsonl(json_path, tokenizer):
     processed_items = []
     for item in data:
         total_processed += 1
-        question = item.get("doc", {}).get("question", "")
+        doc = item.get("doc", {})
+        question = doc.get("question", "") or doc.get("problem", "")
         ground_truth_str = str(item.get("target"))
         raw_generation = ""
         resps = item.get("resps")
@@ -216,6 +218,10 @@ def parse_math500_answers_from_jsonl(json_path, tokenizer):
         if is_correct:
             total_correct += 1
         processed_items.append({
+            "doc_id": item.get("doc_id"),
+            "unique_id": doc.get("unique_id", ""),
+            "level": doc.get("level", ""),
+            "subject": doc.get("subject", ""),
             "question": question,
             "raw_generation": raw_generation,
             "extracted_answer": extracted_answer_str,
@@ -223,6 +229,7 @@ def parse_math500_answers_from_jsonl(json_path, tokenizer):
             "is_correct": is_correct,
             "total_raw_tokens": total_raw_tokens,
             "eot_occurrences": eot_occurrences,
+            "effective_tokens": total_raw_tokens - eot_occurrences,
         })
     return (
         total_correct,
@@ -283,7 +290,32 @@ def evaluate_math500_results(directory, tokenizer_path):
     print(f"  - Avg. Total Tokens:   {avg_len:.2f}")
     print(f"  - Avg. Effective Tokens Ratio: {(100-eot_prop):.2f}%")
     print("=" * 80 + "\n")
-        
+
+    # ---- persist per-problem token counts (useful e.g. as Stage-1 length labels) ----
+    per_problem_csv = os.path.join(directory, "per_problem_tokens.csv")
+    cols = ["doc_id", "unique_id", "level", "subject", "is_correct",
+            "total_raw_tokens", "eot_occurrences", "effective_tokens"]
+    with open(per_problem_csv, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for it in agg_results["all_items"]:
+            w.writerow(it)
+    print(f"  -> wrote per-problem token counts: {per_problem_csv}")
+
+    # ---- append a one-line directory summary to a shared CSV at the results root ----
+    run_name = os.path.basename(os.path.normpath(directory))
+    summary_csv = os.path.join(os.path.dirname(os.path.normpath(directory)) or ".",
+                               "summary_math500.csv")
+    write_header = not os.path.exists(summary_csv)
+    with open(summary_csv, "a", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        if write_header:
+            w.writerow(["run", "processed", "accuracy_pct",
+                        "avg_total_tokens", "avg_effective_tokens", "effective_ratio_pct"])
+        w.writerow([run_name, total_processed, round(accuracy, 2),
+                    round(avg_len, 2), round(avg_effective_len, 2), round(100 - eot_prop, 2)])
+    print(f"  -> appended summary row to: {summary_csv}\n")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

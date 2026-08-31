@@ -210,3 +210,11 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# ---- local additions (probe/canvas fork) --------------------------------------------------
+# 5.8 GB conda env, not source
+conda_envs/
+# slurm logs
+logs/
+*.sbatch.out
+.DS_Store
