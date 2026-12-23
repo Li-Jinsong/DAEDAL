@@ -139,11 +139,13 @@ sh scripts/eval_LLaDA_Baseline.sh
 
 If you find our work helpful, please consider giving a star ⭐ and citation 📝 
 ```bibtex
-@article{li2025beyond,
-  title={Beyond Fixed: Training-Free Variable-Length Denoising for Diffusion Large Language Models},
+@inproceedings{li2026beyond,
+  title={Beyond fixed: Training-free variable-length denoising for diffusion large language models},
   author={Li, Jinsong and Dong, Xiaoyi and Zang, Yuhang and Cao, Yuhang and Wang, Jiaqi and Lin, Dahua},
-  journal={arXiv preprint arXiv:2508.00819},
-  year={2025}
+  booktitle={International Conference on Learning Representations},
+  volume={2026},
+  pages={91715--91731},
+  year={2026}
 }
 ```
 
